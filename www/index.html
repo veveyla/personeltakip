@@ -69,6 +69,7 @@
                         <span class="icon">🔍</span> QR Kod Oku
                     </button>
                 </div>
+                <button id="torch-btn" class="secondary-btn hidden" style="width: 100%; margin-top: 10px;">🔦 Feneri Aç</button>
                 <button id="cancel-scan-btn" class="secondary-btn" style="width: 100%; margin-top: 10px;">İptal Et</button>
             </div>
 
@@ -183,15 +184,60 @@
 
                 <!-- View Logs Section -->
                 <div id="view-logs-section" class="hidden admin-section">
-                    <h4>Son 100 Kayıt</h4>
+                    <div class="logs-header-row">
+                        <h4>Google Sheet Kayıtları</h4>
+                        <div class="logs-header-actions">
+                            <button type="button" id="refresh-logs-btn" class="filter-action-btn" title="Kayıtları Yenile">🔄 Yenile</button>
+                            <button type="button" id="export-logs-btn" class="filter-action-btn" title="Süzülen kayıtları Excel/CSV indir">📥 CSV İndir</button>
+                        </div>
+                    </div>
+
+                    <div class="logs-filter-panel">
+                        <div class="filter-grid">
+                            <div class="filter-field">
+                                <label for="filter-log-name">Kişi (Personel)</label>
+                                <select id="filter-log-name">
+                                    <option value="">Tüm Kişiler</option>
+                                </select>
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-log-location">Yer (Konum)</label>
+                                <select id="filter-log-location">
+                                    <option value="">Tüm Yerler</option>
+                                </select>
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-log-date-start">Başlangıç Tarihi</label>
+                                <input type="date" id="filter-log-date-start">
+                            </div>
+                            <div class="filter-field">
+                                <label for="filter-log-date-end">Bitiş Tarihi</label>
+                                <input type="date" id="filter-log-date-end">
+                            </div>
+                        </div>
+
+                        <div class="filter-quick-row">
+                            <button type="button" class="quick-date-btn active" data-range="all">Tümü</button>
+                            <button type="button" class="quick-date-btn" data-range="today">Bugün</button>
+                            <button type="button" class="quick-date-btn" data-range="yesterday">Dün</button>
+                            <button type="button" class="quick-date-btn" data-range="week">Son 7 Gün</button>
+                            <button type="button" class="quick-date-btn" data-range="month">Bu Ay</button>
+                            <button type="button" id="clear-log-filters-btn" class="filter-clear-btn">Temizle</button>
+                        </div>
+
+                        <div class="logs-summary-bar">
+                            <span id="logs-count-info">Yükleniyor...</span>
+                        </div>
+                    </div>
+
                     <div class="table-container">
                         <table class="glass-table">
                             <thead>
                                 <tr>
-                                    <th>İsim</th>
-                                    <th>Konum</th>
-                                    <th>Tarih</th>
-                                    <th>Saat</th>
+                                    <th class="sortable-th" data-sort-col="name">İsim <span class="sort-indicator"></span></th>
+                                    <th class="sortable-th" data-sort-col="location">Konum <span class="sort-indicator"></span></th>
+                                    <th class="sortable-th" data-sort-col="date">Tarih <span class="sort-indicator"></span></th>
+                                    <th class="sortable-th" data-sort-col="time">Saat <span class="sort-indicator"></span></th>
                                 </tr>
                             </thead>
                             <tbody id="logs-table-body">

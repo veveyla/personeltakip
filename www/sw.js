@@ -1,4 +1,4 @@
-const CACHE_NAME = 'personeltakip-v1.1';
+const CACHE_NAME = 'personeltakip-v1.3';
 const APP_SHELL = [
     './',
     './index.html',

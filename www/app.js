@@ -25,6 +25,7 @@ const backHomeBtn = document.getElementById('back-home-btn');
 const personnelInput = document.getElementById('personnel-name-input');
 const readyScanBtn = document.getElementById('ready-scan-btn');
 const cancelScanBtn = document.getElementById('cancel-scan-btn');
+const torchBtn = document.getElementById('torch-btn');
 const scannerSection = document.getElementById('scanner-section');
 
 // Settings Elements
@@ -510,6 +511,39 @@ function setupEventListeners() {
         handleFetchLogs();
     });
 
+    // Kayıt süzme (filtreleme), sıralama, yenileme ve dışa aktarma kontrolleri
+    const filterNameEl = document.getElementById('filter-log-name');
+    const filterLocationEl = document.getElementById('filter-log-location');
+    const filterDateStartEl = document.getElementById('filter-log-date-start');
+    const filterDateEndEl = document.getElementById('filter-log-date-end');
+    const clearLogFiltersBtn = document.getElementById('clear-log-filters-btn');
+    const refreshLogsBtn = document.getElementById('refresh-logs-btn');
+    const exportLogsBtn = document.getElementById('export-logs-btn');
+
+    if (filterNameEl) filterNameEl.addEventListener('change', applyLogFilters);
+    if (filterLocationEl) filterLocationEl.addEventListener('change', applyLogFilters);
+    if (filterDateStartEl) {
+        filterDateStartEl.addEventListener('change', () => {
+            syncQuickDateButtonsFromInputs();
+            applyLogFilters();
+        });
+    }
+    if (filterDateEndEl) {
+        filterDateEndEl.addEventListener('change', () => {
+            syncQuickDateButtonsFromInputs();
+            applyLogFilters();
+        });
+    }
+    document.querySelectorAll('.quick-date-btn').forEach(btn => {
+        btn.addEventListener('click', () => applyQuickDateRange(btn.dataset.range));
+    });
+    if (clearLogFiltersBtn) clearLogFiltersBtn.addEventListener('click', resetLogFilters);
+    if (refreshLogsBtn) refreshLogsBtn.addEventListener('click', handleFetchLogs);
+    if (exportLogsBtn) exportLogsBtn.addEventListener('click', exportFilteredLogsCsv);
+    document.querySelectorAll('.sortable-th').forEach(th => {
+        th.addEventListener('click', () => handleSortLogs(th.dataset.sortCol));
+    });
+
     document.getElementById('save-staff-btn').addEventListener('click', handleAddStaff);
 
     // Auto-uppercase for add staff input
@@ -541,8 +575,11 @@ function setupEventListeners() {
     newScanBtn.addEventListener('click', handleQuickScan);
     backHomeBtn.addEventListener('click', showHomeView);
     
-    // Kamera tarama işlemi iptal tuşu
+    // Kamera tarama işlemi iptal ve fener tuşu
     cancelScanBtn.addEventListener('click', handleCancelScan);
+    if (torchBtn) {
+        torchBtn.addEventListener('click', toggleWebTorch);
+    }
 
     // Auto-uppercase for name input
     personnelInput.addEventListener('input', (e) => {
@@ -606,9 +643,119 @@ function releaseLeftoverVideoStreams() {
     } catch (_) {}
 }
 
+function getNativeQrScanner() {
+    return (typeof Capacitor !== 'undefined' && Capacitor.Plugins && Capacitor.Plugins.NativeQrScanner)
+        ? Capacitor.Plugins.NativeQrScanner
+        : null;
+}
+
+let activeWebVideoTrack = null;
+let isWebTorchOn = false;
+
+async function optimizeWebCameraTrack() {
+    activeWebVideoTrack = null;
+    isWebTorchOn = false;
+    if (torchBtn) {
+        torchBtn.classList.add('hidden');
+        torchBtn.textContent = '🔦 Feneri Aç';
+    }
+
+    try {
+        const video = document.querySelector('#reader video');
+        if (!video || !video.srcObject || typeof video.srcObject.getVideoTracks !== 'function') return;
+        const tracks = video.srcObject.getVideoTracks();
+        if (!tracks || tracks.length === 0) return;
+
+        const track = tracks[0];
+        activeWebVideoTrack = track;
+
+        if (typeof track.getCapabilities === 'function' && typeof track.applyConstraints === 'function') {
+            const caps = track.getCapabilities();
+            const advanced = [];
+
+            if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+                advanced.push({ focusMode: 'continuous' });
+            }
+            if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+                advanced.push({ exposureMode: 'continuous' });
+            }
+            if (Array.isArray(caps.whiteBalanceMode) && caps.whiteBalanceMode.includes('continuous')) {
+                advanced.push({ whiteBalanceMode: 'continuous' });
+            }
+
+            if (advanced.length > 0) {
+                try {
+                    await track.applyConstraints({ advanced });
+                } catch (_) {}
+            }
+
+            if (caps.torch && torchBtn && appSettings.camera === 'environment') {
+                torchBtn.classList.remove('hidden');
+            }
+        }
+    } catch (_) {}
+}
+
+async function toggleWebTorch() {
+    if (!activeWebVideoTrack || typeof activeWebVideoTrack.applyConstraints !== 'function') return;
+    try {
+        const next = !isWebTorchOn;
+        await activeWebVideoTrack.applyConstraints({ advanced: [{ torch: next }] });
+        isWebTorchOn = next;
+        if (torchBtn) {
+            torchBtn.textContent = isWebTorchOn ? '🔦 Feneri Kapat' : '🔦 Feneri Aç';
+        }
+    } catch (err) {
+        console.warn('Fener açılamadı:', err);
+    }
+}
+
+async function handleDecodedQrText(decodedText, scanTime = new Date()) {
+    const name = activePersonnelName || savedPersonnelName || normalizeTurkishUpper(personnelInput.value);
+    const cleanedLocation = fixQrTurkishEncoding(decodedText);
+
+    try {
+        const isSuccess = await processEntry(cleanedLocation, name, scanTime);
+        if (!isSuccess) {
+            showHomeView();
+        }
+    } catch (err) {
+        console.error("Tarama isleme hatasi:", err);
+        const { dateStr, timeStr } = formatDateTimeTr(scanTime);
+        await saveEntryOffline(cleanedLocation, name, dateStr, timeStr, true);
+    }
+}
+
 // Scanning Logic
 async function startScanning() {
     if (isStartingCamera) return;
+
+    // Android uygulamasında ultra hızlı yerel CameraX + Google ML Kit tarayıcısını kullan
+    const nativeScanner = getNativeQrScanner();
+    if (nativeScanner) {
+        isStartingCamera = true;
+        isProcessingScan = false;
+        try {
+            const res = await nativeScanner.scan({ camera: appSettings.camera });
+            if (res && !res.cancelled && res.text) {
+                isProcessingScan = true;
+                await handleDecodedQrText(res.text, new Date());
+            } else {
+                if (res && res.error) {
+                    showToast("HATA: " + res.error);
+                }
+                showHomeView();
+            }
+        } catch (err) {
+            console.error("Yerel QR tarayıcı hatası:", err);
+            showToast("HATA: Kamera başlatılamadı. Lütfen izinleri kontrol edin.");
+            showHomeView();
+        } finally {
+            isStartingCamera = false;
+            isProcessingScan = false;
+        }
+        return;
+    }
 
     if (html5QrCode && html5QrCode.isScanning) {
         await stopScanning();
@@ -644,13 +791,16 @@ async function startScanning() {
         releaseLeftoverVideoStreams();
         document.getElementById('reader').innerHTML = '';
 
-        // KRITIK: Android WebView'de native BarcodeDetector bazi telefonlarda uygulamayi cokertiyor.
-        // Bu yuzden daima guvenli JS ZXing cozucuyu kullaniyoruz.
+        // Web / Chrome / modern tarayıcılarda donanımsal BarcodeDetector çok daha hızlıdır.
+        // Eski Android WebView sürümlerinde ise güvenli JS ZXing kullan.
+        const isAndroidWebView = /Android/i.test(navigator.userAgent || '') && typeof Capacitor !== 'undefined';
+        const useNativeDetector = !isAndroidWebView;
+
         const qrConfig = {
             verbose: false,
-            useBarCodeDetectorIfSupported: false,
+            useBarCodeDetectorIfSupported: useNativeDetector,
             experimentalFeatures: {
-                useBarCodeDetectorIfSupported: false
+                useBarCodeDetectorIfSupported: useNativeDetector
             }
         };
         if (typeof Html5QrcodeSupportedFormats !== 'undefined') {
@@ -658,13 +808,25 @@ async function startScanning() {
         }
         html5QrCode = new Html5Qrcode("reader", qrConfig);
 
-        // qrbox olmadan tum kareyi tara + 800x600 net goruntu + 10 fps (hem cokmez hem kolay okur)
+        // 25 FPS + 720p HD + arka kamerada disableFlip (2x hız) + optimize qrbox
+        const dynamicQrBox = (viewfinderWidth, viewfinderHeight) => {
+            const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+            const size = Math.max(180, Math.floor(minEdge * 0.78));
+            return { width: size, height: size };
+        };
+
+        const baseFastOpts = {
+            fps: 25,
+            qrbox: dynamicQrBox,
+            disableFlip: appSettings.camera === 'environment'
+        };
+
         const scanOptions = {
-            fps: 10,
+            ...baseFastOpts,
             videoConstraints: {
                 facingMode: { ideal: appSettings.camera },
-                width: { ideal: 800 },
-                height: { ideal: 600 }
+                width: { ideal: 1280 },
+                height: { ideal: 720 }
             }
         };
 
@@ -676,11 +838,11 @@ async function startScanning() {
                 onScanFailure
             );
         } catch (primaryErr) {
-            console.warn("800x600 facingMode baslatma basarisiz, standart moda geciliyor:", primaryErr);
+            console.warn("1280x720 facingMode baslatma basarisiz, standart moda geciliyor:", primaryErr);
             try {
                 await html5QrCode.start(
                     { facingMode: appSettings.camera },
-                    { fps: 10 },
+                    baseFastOpts,
                     onScanSuccess,
                     onScanFailure
                 );
@@ -714,12 +876,15 @@ async function startScanning() {
 
                 await html5QrCode.start(
                     selectedCamId,
-                    { fps: 10 },
+                    baseFastOpts,
                     onScanSuccess,
                     onScanFailure
                 );
             }
         }
+
+        // Sürekli otomatik odaklama (autofocus) ve fener desteğini aktif et
+        await optimizeWebCameraTrack();
 
         scanBtn.innerHTML = '<span class="icon">⏹</span> Durdur';
         showToast("Kamera açıldı, kodu okutun.");
@@ -734,6 +899,13 @@ async function startScanning() {
 }
 
 async function stopScanning() {
+    activeWebVideoTrack = null;
+    isWebTorchOn = false;
+    if (torchBtn) {
+        torchBtn.classList.add('hidden');
+        torchBtn.textContent = '🔦 Feneri Aç';
+    }
+
     if (html5QrCode) {
         try {
             const state = html5QrCode.getState ? html5QrCode.getState() : 0;
@@ -747,8 +919,7 @@ async function stopScanning() {
 
         releaseLeftoverVideoStreams();
 
-        // Android WebView GPU/SurfaceTexture serbest kalmasi icin kisa bekleme
-        await waitMs(180);
+        await waitMs(80);
 
         try {
             await html5QrCode.clear();
@@ -775,25 +946,15 @@ function onScanSuccess(decodedText, decodedResult) {
     scannerOverlay.style.background = 'rgba(0,0,0,0.8)';
     scannerOverlay.innerHTML = '<div style="color:#00ff88; font-size:22px; font-weight:bold; margin-top:40%; text-align:center;">OKUNDU!<br>Kaydediliyor...</div>';
 
-    const name = activePersonnelName || savedPersonnelName || normalizeTurkishUpper(personnelInput.value);
-    const cleanedLocation = fixQrTurkishEncoding(decodedText);
-
     // html5-qrcode kare isleme dongusunden cikarak kamerayi guvenle kapat, sonra isle
     setTimeout(async () => {
         try {
             await stopScanning();
-            const isSuccess = await processEntry(cleanedLocation, name, scanTime);
-            if (!isSuccess) {
-                showHomeView();
-            }
-        } catch (err) {
-            console.error("Tarama isleme hatasi:", err);
-            const { dateStr, timeStr } = formatDateTimeTr(scanTime);
-            await saveEntryOffline(cleanedLocation, name, dateStr, timeStr, true);
+            await handleDecodedQrText(decodedText, scanTime);
         } finally {
             isProcessingScan = false;
         }
-    }, 60);
+    }, 30);
 }
 
 // Handlers for new workflow and settings
@@ -812,12 +973,16 @@ async function startScanForPersonnel(checkedName, saveAsDefault = false) {
 
     activePersonnelName = checkedName;
 
-    // İsim uygunsa kartları gizle, okuyucu bölgesini göster ve başlat
+    // İsim uygunsa kartları gizle
     nameInputCard.classList.add('hidden');
     savedUserCard.classList.add('hidden');
     processingCard.classList.add('hidden');
     resultCard.classList.add('hidden');
-    scannerSection.classList.remove('hidden');
+
+    // Yerel Android tarayıcısı varsa doğrudan tam ekran kamerayı aç (WebView önizlemesi gösterme)
+    if (!getNativeQrScanner()) {
+        scannerSection.classList.remove('hidden');
+    }
     renderPendingQueue();
     
     await startScanning();
@@ -1329,43 +1494,388 @@ async function handleAddStaff() {
     }
 }
 
+// Google Sheet Kayıtları Süzme & Sıralama Durumu
+let allFetchedLogs = [];
+let filteredLogs = [];
+let logSortState = { col: null, dir: 'desc' };
+
+function toLocalIsoDate(dateObj) {
+    const pad = n => String(n).padStart(2, '0');
+    return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}`;
+}
+
+function parseSheetDate(raw) {
+    if (raw === null || raw === undefined) return { display: '-', iso: '' };
+    const str = String(raw).trim();
+    if (!str) return { display: '-', iso: '' };
+
+    const pad = n => String(n).padStart(2, '0');
+
+    // DD.MM.YYYY veya DD/MM/YYYY
+    const dmy = str.match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})$/);
+    if (dmy) {
+        const d = Number(dmy[1]);
+        const m = Number(dmy[2]);
+        const y = Number(dmy[3]);
+        return {
+            display: `${pad(d)}.${pad(m)}.${y}`,
+            iso: `${y}-${pad(m)}-${pad(d)}`
+        };
+    }
+
+    // YYYY-MM-DD (yalnızca tarih)
+    const ymd = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (ymd) {
+        const y = Number(ymd[1]);
+        const m = Number(ymd[2]);
+        const d = Number(ymd[3]);
+        return {
+            display: `${pad(d)}.${pad(m)}.${y}`,
+            iso: `${y}-${pad(m)}-${pad(d)}`
+        };
+    }
+
+    // ISO tarih-saat veya Google Sheet Date serileştirmesi
+    const parsed = new Date(str);
+    if (!isNaN(parsed.getTime())) {
+        const y = parsed.getFullYear();
+        const m = parsed.getMonth() + 1;
+        const d = parsed.getDate();
+        return {
+            display: `${pad(d)}.${pad(m)}.${y}`,
+            iso: `${y}-${pad(m)}-${pad(d)}`
+        };
+    }
+
+    return { display: str, iso: '' };
+}
+
+function parseSheetTime(raw) {
+    if (raw === null || raw === undefined) return '-';
+    const str = String(raw).trim();
+    if (!str) return '-';
+
+    if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
+        const parsed = new Date(str);
+        if (!isNaN(parsed.getTime())) {
+            const pad = n => String(n).padStart(2, '0');
+            return `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
+        }
+    }
+    return str;
+}
+
+function buildLogTimestamp(dateIso, timeStr) {
+    if (!dateIso) return 0;
+    const tMatch = String(timeStr || '').match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    const hh = tMatch ? String(tMatch[1]).padStart(2, '0') : '00';
+    const mm = tMatch ? String(tMatch[2]).padStart(2, '0') : '00';
+    const ss = tMatch && tMatch[3] ? String(tMatch[3]).padStart(2, '0') : '00';
+    const dt = new Date(`${dateIso}T${hh}:${mm}:${ss}`);
+    return isNaN(dt.getTime()) ? 0 : dt.getTime();
+}
+
+function normalizeLogRow(row) {
+    const arr = Array.isArray(row) ? row : [];
+    const name = arr[0] !== undefined && arr[0] !== null ? String(arr[0]).trim() : '';
+    const location = arr[1] !== undefined && arr[1] !== null ? String(arr[1]).trim() : '';
+    const dateParsed = parseSheetDate(arr[2]);
+    const time = parseSheetTime(arr[3]);
+    return {
+        name: name || '-',
+        location: location || '-',
+        dateDisplay: dateParsed.display,
+        dateIso: dateParsed.iso,
+        time: time || '-',
+        timestamp: buildLogTimestamp(dateParsed.iso, time)
+    };
+}
+
+function populateLogFilterOptions() {
+    const nameSelect = document.getElementById('filter-log-name');
+    const locSelect = document.getElementById('filter-log-location');
+    if (!nameSelect || !locSelect) return;
+
+    const prevName = nameSelect.value;
+    const prevLoc = locSelect.value;
+
+    const nameCounts = new Map();
+    const locCounts = new Map();
+
+    allFetchedLogs.forEach(item => {
+        if (item.name && item.name !== '-') {
+            nameCounts.set(item.name, (nameCounts.get(item.name) || 0) + 1);
+        }
+        if (item.location && item.location !== '-') {
+            locCounts.set(item.location, (locCounts.get(item.location) || 0) + 1);
+        }
+    });
+
+    const sortedNames = [...nameCounts.keys()].sort((a, b) => a.localeCompare(b, 'tr', { sensitivity: 'base' }));
+    const sortedLocs = [...locCounts.keys()].sort((a, b) => a.localeCompare(b, 'tr', { sensitivity: 'base', numeric: true }));
+
+    nameSelect.innerHTML = '';
+    const allNameOpt = document.createElement('option');
+    allNameOpt.value = '';
+    allNameOpt.textContent = `Tüm Kişiler (${sortedNames.length})`;
+    nameSelect.appendChild(allNameOpt);
+    sortedNames.forEach(name => {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = `${name} (${nameCounts.get(name)})`;
+        nameSelect.appendChild(opt);
+    });
+
+    locSelect.innerHTML = '';
+    const allLocOpt = document.createElement('option');
+    allLocOpt.value = '';
+    allLocOpt.textContent = `Tüm Yerler (${sortedLocs.length})`;
+    locSelect.appendChild(allLocOpt);
+    sortedLocs.forEach(loc => {
+        const opt = document.createElement('option');
+        opt.value = loc;
+        opt.textContent = `${loc} (${locCounts.get(loc)})`;
+        locSelect.appendChild(opt);
+    });
+
+    if (prevName && nameCounts.has(prevName)) nameSelect.value = prevName;
+    if (prevLoc && locCounts.has(prevLoc)) locSelect.value = prevLoc;
+}
+
+function setActiveQuickDateButton(rangeName) {
+    document.querySelectorAll('.quick-date-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.range === rangeName);
+    });
+}
+
+function syncQuickDateButtonsFromInputs() {
+    const startVal = (document.getElementById('filter-log-date-start') || {}).value || '';
+    const endVal = (document.getElementById('filter-log-date-end') || {}).value || '';
+    if (!startVal && !endVal) {
+        setActiveQuickDateButton('all');
+    } else {
+        setActiveQuickDateButton('');
+    }
+}
+
+function applyQuickDateRange(range) {
+    const startInput = document.getElementById('filter-log-date-start');
+    const endInput = document.getElementById('filter-log-date-end');
+    if (!startInput || !endInput) return;
+
+    const now = new Date();
+    const todayIso = toLocalIsoDate(now);
+
+    if (range === 'all') {
+        startInput.value = '';
+        endInput.value = '';
+    } else if (range === 'today') {
+        startInput.value = todayIso;
+        endInput.value = todayIso;
+    } else if (range === 'yesterday') {
+        const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+        const yestIso = toLocalIsoDate(yest);
+        startInput.value = yestIso;
+        endInput.value = yestIso;
+    } else if (range === 'week') {
+        const weekAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+        startInput.value = toLocalIsoDate(weekAgo);
+        endInput.value = todayIso;
+    } else if (range === 'month') {
+        const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+        startInput.value = toLocalIsoDate(monthStart);
+        endInput.value = todayIso;
+    }
+
+    setActiveQuickDateButton(range);
+    applyLogFilters();
+}
+
+function resetLogFilters() {
+    const nameEl = document.getElementById('filter-log-name');
+    const locEl = document.getElementById('filter-log-location');
+    const startEl = document.getElementById('filter-log-date-start');
+    const endEl = document.getElementById('filter-log-date-end');
+
+    if (nameEl) nameEl.value = '';
+    if (locEl) locEl.value = '';
+    if (startEl) startEl.value = '';
+    if (endEl) endEl.value = '';
+    logSortState = { col: null, dir: 'desc' };
+    updateSortIndicators();
+    setActiveQuickDateButton('all');
+    applyLogFilters();
+}
+
+function handleSortLogs(col) {
+    if (!col) return;
+    if (logSortState.col === col) {
+        logSortState.dir = logSortState.dir === 'asc' ? 'desc' : 'asc';
+    } else {
+        logSortState.col = col;
+        logSortState.dir = (col === 'date' || col === 'time') ? 'desc' : 'asc';
+    }
+    updateSortIndicators();
+    applyLogFilters();
+}
+
+function updateSortIndicators() {
+    document.querySelectorAll('.sortable-th').forEach(th => {
+        const indicator = th.querySelector('.sort-indicator');
+        if (!indicator) return;
+        if (th.dataset.sortCol === logSortState.col) {
+            indicator.textContent = logSortState.dir === 'asc' ? '▲' : '▼';
+        } else {
+            indicator.textContent = '';
+        }
+    });
+}
+
+function applyLogFilters() {
+    const tbody = document.getElementById('logs-table-body');
+    const countInfo = document.getElementById('logs-count-info');
+    if (!tbody) return;
+
+    const selectedName = (document.getElementById('filter-log-name') || {}).value || '';
+    const selectedLoc = (document.getElementById('filter-log-location') || {}).value || '';
+    const startDate = (document.getElementById('filter-log-date-start') || {}).value || '';
+    const endDate = (document.getElementById('filter-log-date-end') || {}).value || '';
+
+    const hasActiveFilter = !!(selectedName || selectedLoc || startDate || endDate);
+
+    let list = allFetchedLogs.filter(item => {
+        if (selectedName && item.name !== selectedName) return false;
+        if (selectedLoc && item.location !== selectedLoc) return false;
+        if (startDate && (!item.dateIso || item.dateIso < startDate)) return false;
+        if (endDate && (!item.dateIso || item.dateIso > endDate)) return false;
+        return true;
+    });
+
+    if (logSortState.col) {
+        const mult = logSortState.dir === 'asc' ? 1 : -1;
+        list = [...list].sort((a, b) => {
+            if (logSortState.col === 'name') {
+                return a.name.localeCompare(b.name, 'tr', { sensitivity: 'base' }) * mult;
+            }
+            if (logSortState.col === 'location') {
+                return a.location.localeCompare(b.location, 'tr', { sensitivity: 'base', numeric: true }) * mult;
+            }
+            if (logSortState.col === 'date') {
+                return (a.timestamp - b.timestamp) * mult;
+            }
+            if (logSortState.col === 'time') {
+                return a.time.localeCompare(b.time) * mult;
+            }
+            return 0;
+        });
+    }
+
+    filteredLogs = list;
+
+    if (countInfo) {
+        if (allFetchedLogs.length === 0) {
+            countInfo.textContent = 'Kayıt bulunamadı';
+        } else if (hasActiveFilter) {
+            countInfo.textContent = `Süzülen: ${filteredLogs.length} / ${allFetchedLogs.length} kayıt`;
+        } else {
+            countInfo.textContent = `Toplam ${allFetchedLogs.length} kayıt`;
+        }
+    }
+
+    tbody.innerHTML = '';
+
+    if (allFetchedLogs.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding: 15px;">Kayıt bulunamadı.</td></tr>';
+        return;
+    }
+
+    if (filteredLogs.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding: 15px;">Seçilen filtrelere uygun kayıt bulunamadı.</td></tr>';
+        return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    filteredLogs.forEach(item => {
+        const tr = document.createElement('tr');
+        [item.name, item.location, item.dateDisplay, item.time].forEach(val => {
+            const td = document.createElement('td');
+            td.textContent = val || '-';
+            tr.appendChild(td);
+        });
+        fragment.appendChild(tr);
+    });
+    tbody.appendChild(fragment);
+}
+
+function exportFilteredLogsCsv() {
+    if (!filteredLogs || filteredLogs.length === 0) {
+        showToast('Dışa aktarılacak kayıt bulunamadı.');
+        return;
+    }
+
+    const escapeCsv = val => `"${String(val || '').replace(/"/g, '""')}"`;
+    const rows = [
+        ['İsim', 'Konum', 'Tarih', 'Saat'].map(escapeCsv).join(';'),
+        ...filteredLogs.map(item =>
+            [item.name, item.location, item.dateDisplay, item.time].map(escapeCsv).join(';')
+        )
+    ];
+
+    const csvContent = '\uFEFF' + rows.join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `personel-kayitlari-${toLocalIsoDate(new Date())}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`${filteredLogs.length} kayıt CSV olarak indirildi.`);
+}
+
 async function handleFetchLogs() {
     const tbody = document.getElementById('logs-table-body');
+    const countInfo = document.getElementById('logs-count-info');
     tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding: 15px;">Yükleniyor... Lütfen bekleyin.</td></tr>';
+    if (countInfo) countInfo.textContent = 'Google Sheet verileri yükleniyor...';
 
     try {
         const formData = new URLSearchParams();
         formData.append('action', 'get_logs');
+        formData.append('limit', 'all');
 
         const response = await fetchWithTimeout(GOOGLE_SCRIPT_URL, {
             method: 'POST',
             body: formData
-        }, 10000);
+        }, 15000);
 
         const result = await response.json();
-        
-        if (result.success && result.data) {
-            tbody.innerHTML = '';
-            if(result.data.length === 0) {
-                 tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding: 15px;">Kayıt bulunamadı.</td></tr>';
-                 return;
-            }
 
-            result.data.forEach(row => {
-               // row format: [İsim, Lokasyon, Tarih, Saat]
-               const tr = document.createElement('tr');
-               row.forEach(cellText => {
-                   const td = document.createElement('td');
-                   td.textContent = cellText || "-";
-                   tr.appendChild(td);
-               });
-               tbody.appendChild(tr);
-            });
+        if (result && result.success && Array.isArray(result.data)) {
+            allFetchedLogs = result.data.map(normalizeLogRow);
+            populateLogFilterOptions();
+            applyLogFilters();
         } else {
-            tbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding: 15px; color: var(--error);">Tablo Çekilemedi: ${result.message}</td></tr>`;
+            allFetchedLogs = [];
+            filteredLogs = [];
+            tbody.innerHTML = '';
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 4;
+            td.style.textAlign = 'center';
+            td.style.padding = '15px';
+            td.style.color = 'var(--error)';
+            td.textContent = `Tablo Çekilemedi: ${(result && result.message) || 'Bilinmeyen hata'}`;
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            if (countInfo) countInfo.textContent = 'Veri alınamadı';
         }
-    } catch(err) {
+    } catch (err) {
+        allFetchedLogs = [];
+        filteredLogs = [];
         tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding: 15px; color: var(--error);">Bağlantı Hatası</td></tr>';
+        if (countInfo) countInfo.textContent = 'Bağlantı hatası';
     }
 }
 
