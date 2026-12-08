@@ -651,6 +651,132 @@ function getNativeQrScanner() {
 
 let activeWebVideoTrack = null;
 let isWebTorchOn = false;
+let dottedQrRescueTimer = null;
+let dottedQrRescueBusy = false;
+let dottedQrRescueStep = 0;
+let dottedQrRescueCanvas = null;
+
+function stopDottedQrRescueLoop() {
+    if (dottedQrRescueTimer) {
+        clearInterval(dottedQrRescueTimer);
+        dottedQrRescueTimer = null;
+    }
+    dottedQrRescueBusy = false;
+}
+
+function applyDottedQrPreprocess(imgData, mode) {
+    const w = imgData.width;
+    const h = imgData.height;
+    const d = imgData.data;
+    const len = w * h;
+    const gray = new Uint8Array(len);
+    for (let i = 0, p = 0; i < len; i++, p += 4) {
+        gray[i] = (d[p] * 77 + d[p + 1] * 150 + d[p + 2] * 29) >> 8;
+    }
+
+    const tmp = new Uint8Array(len);
+    const out = new Uint8Array(len);
+
+    if (mode === 0) {
+        // 1px koyu genişletme (min-filter): daire noktalar arası beyaz boşluğu kapatır
+        for (let y = 0; y < h; y++) {
+            const row = y * w;
+            for (let x = 0; x < w; x++) {
+                let m = gray[row + x];
+                if (x > 0 && gray[row + x - 1] < m) m = gray[row + x - 1];
+                if (x + 1 < w && gray[row + x + 1] < m) m = gray[row + x + 1];
+                tmp[row + x] = m;
+            }
+        }
+        for (let y = 0; y < h; y++) {
+            const row = y * w;
+            const up = y > 0 ? (y - 1) * w : row;
+            const dn = y + 1 < h ? (y + 1) * w : row;
+            for (let x = 0; x < w; x++) {
+                let m = tmp[row + x];
+                if (tmp[up + x] < m) m = tmp[up + x];
+                if (tmp[dn + x] < m) m = tmp[dn + x];
+                out[row + x] = m;
+            }
+        }
+    } else {
+        // 2px yumuşatma (box-blur): daha büyük / aralıklı noktalı QR kodları birleştirir
+        const r = 2;
+        for (let y = 0; y < h; y++) {
+            const row = y * w;
+            for (let x = 0; x < w; x++) {
+                const x0 = x > r ? x - r : 0;
+                const x1 = x + r < w ? x + r : w - 1;
+                let s = 0;
+                for (let k = x0; k <= x1; k++) s += gray[row + k];
+                tmp[row + x] = (s / (x1 - x0 + 1)) | 0;
+            }
+        }
+        for (let y = 0; y < h; y++) {
+            const y0 = y > r ? y - r : 0;
+            const y1 = y + r < h ? y + r : h - 1;
+            const row = y * w;
+            for (let x = 0; x < w; x++) {
+                let s = 0;
+                for (let k = y0; k <= y1; k++) s += tmp[k * w + x];
+                out[row + x] = (s / (y1 - y0 + 1)) | 0;
+            }
+        }
+    }
+
+    for (let i = 0, p = 0; i < len; i++, p += 4) {
+        const v = out[i];
+        d[p] = v;
+        d[p + 1] = v;
+        d[p + 2] = v;
+        d[p + 3] = 255;
+    }
+}
+
+function startDottedQrRescueLoop() {
+    stopDottedQrRescueLoop();
+    if (!html5QrCode || !html5QrCode.qrcode || typeof html5QrCode.qrcode.decodeAsync !== 'function') return;
+
+    if (!dottedQrRescueCanvas) {
+        dottedQrRescueCanvas = document.createElement('canvas');
+    }
+
+    dottedQrRescueTimer = setInterval(async () => {
+        if (dottedQrRescueBusy || isProcessingScan || !html5QrCode || !html5QrCode.isScanning) return;
+        const video = document.querySelector('#reader video');
+        if (!video || !video.videoWidth || !video.videoHeight) return;
+
+        dottedQrRescueBusy = true;
+        try {
+            const vw = video.videoWidth;
+            const vh = video.videoHeight;
+            const cropSize = Math.floor(Math.min(vw, vh) * 0.90);
+            const sx = Math.floor((vw - cropSize) / 2);
+            const sy = Math.floor((vh - cropSize) / 2);
+            const targetSize = Math.min(400, cropSize);
+
+            dottedQrRescueCanvas.width = targetSize;
+            dottedQrRescueCanvas.height = targetSize;
+            const ctx = dottedQrRescueCanvas.getContext('2d', { willReadFrequently: true });
+            if (!ctx) return;
+
+            ctx.drawImage(video, sx, sy, cropSize, cropSize, 0, 0, targetSize, targetSize);
+            const imgData = ctx.getImageData(0, 0, targetSize, targetSize);
+            applyDottedQrPreprocess(imgData, dottedQrRescueStep % 2);
+            dottedQrRescueStep++;
+            ctx.putImageData(imgData, 0, 0);
+
+            const res = await html5QrCode.qrcode.decodeAsync(dottedQrRescueCanvas);
+            if (res && res.text && !isProcessingScan) {
+                onScanSuccess(res.text, res);
+            }
+        } catch (_) {
+            // Bu karede noktalı QR bulunamadı, normal akış devam eder
+        } finally {
+            dottedQrRescueBusy = false;
+        }
+    }, 180);
+}
 
 async function optimizeWebCameraTrack() {
     activeWebVideoTrack = null;
@@ -808,6 +934,14 @@ async function startScanning() {
         }
         html5QrCode = new Html5Qrcode("reader", qrConfig);
 
+        // ZXing TRY_HARDER modunu aç (açılı, parlak ve noktalı QR etiketlerde çok daha yüksek okuma)
+        try {
+            const pd = html5QrCode.qrcode && (html5QrCode.qrcode.primaryDecoder || html5QrCode.qrcode.secondaryDecoder);
+            if (pd && pd.hints && typeof pd.hints.set === 'function') {
+                pd.hints.set(3, true);
+            }
+        } catch (_) {}
+
         // 25 FPS + 720p HD + arka kamerada disableFlip (2x hız) + optimize qrbox
         const dynamicQrBox = (viewfinderWidth, viewfinderHeight) => {
             const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
@@ -885,6 +1019,8 @@ async function startScanning() {
 
         // Sürekli otomatik odaklama (autofocus) ve fener desteğini aktif et
         await optimizeWebCameraTrack();
+        // Noktalı (daire) / stilize QR kodları da anında okuyabilmek için paralel kurtarma taramasını başlat
+        startDottedQrRescueLoop();
 
         scanBtn.innerHTML = '<span class="icon">⏹</span> Durdur';
         showToast("Kamera açıldı, kodu okutun.");
@@ -899,6 +1035,7 @@ async function startScanning() {
 }
 
 async function stopScanning() {
+    stopDottedQrRescueLoop();
     activeWebVideoTrack = null;
     isWebTorchOn = false;
     if (torchBtn) {
